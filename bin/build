@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+##############################################################################
+# OmarchyAppleMusic build
+#
+# Put the terminal app, playback process and sign-in helper together so they
+# can run from build/ or be installed under the same prefix.
+##############################################################################
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+mkdir -p "$root/build"
+(cd "$root/tui" && go build -trimpath -o "$root/build/omarchy-apple-music" .)
+"$root/playback/build"

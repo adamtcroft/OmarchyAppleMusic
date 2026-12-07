@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+##############################################################################
+# Playback build
+#
+# Compile the bridge within the pinned Vibez module so it can reuse the
+# existing player, catalog client and desktop media controls.
+##############################################################################
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+output=${1:-"$root/build/needle-playback"}
+source=${VIBEZ_SOURCE:-"$root/build/vibez"}
+commit=2a205d5850a4674e8a15f0edd59f5a9f3fec0b6c
+
+if [[ ! -d "$source/.git" ]]; then
+  git clone --branch v2.3.7 --depth 1 https://github.com/simonepelosi/vibez.git "$source"
+fi
+if [[ $(git -C "$source" rev-parse HEAD) != "$commit" ]]; then
+  printf 'Playback requires Vibez v2.3.7 (%s).\n' "$commit" >&2
+  exit 1
+fi
+
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+git -C "$source" archive "$commit" | tar -x -C "$stage"
+mkdir -p "$stage/cmd/needle-playback" "$(dirname -- "$output")"
+cp "$root/playback/"{main,server,catalog}.go "$stage/cmd/needle-playback/"
+cp "$root/playback/library.go" "$stage/internal/provider/apple/needle_library.go"
+cp "$root/playback/collection.go" "$stage/internal/player/browserless/needle_collection.go"
+sed -i 's@org.mpris.MediaPlayer2.vibez@org.mpris.MediaPlayer2.needle@g; s@/org/vibez/track/@/org/needle/track/@g; s@"vibez"@"OmarchyAppleMusic"@g' "$stage/internal/player/mpris/server.go"
+output=$(realpath -m -- "$output")
+(cd -- "$stage" && go build -trimpath -o "$output" ./cmd/needle-playback)
+
+# The upstream release handles one-time sign-in and obtains its own developer
+# token. Keep its broker credentials in that release instead of duplicating them.
+if [[ $(uname -m) != x86_64 ]]; then
+  printf 'The bundled sign-in helper currently supports Linux x86-64.\n' >&2
+  exit 1
+fi
+helper=$(dirname -- "$output")/needle-auth
+archive=${VIBEZ_AUTH_ARCHIVE:-"$stage/vibez_linux_amd64.tar.gz"}
+if [[ ! -f "$archive" ]]; then
+  curl -fLsS --max-time 120 \
+    https://github.com/simonepelosi/vibez/releases/download/v2.3.7/vibez_linux_amd64.tar.gz \
+    -o "$archive"
+fi
+checksum=ac9286f6c6e515510d62753487592187846184d3e682a166a073d5d130b11cbd
+if [[ $(sha256sum < "$archive" | cut -d ' ' -f 1) != "$checksum" ]]; then
+  printf 'Could not verify the Vibez sign-in helper.\n' >&2
+  exit 1
+fi
+tar -xzf "$archive" -C "$stage" vibez
+install -m 0755 "$stage/vibez" "$helper"
+install -m 0644 "$stage/LICENSE" "$(dirname -- "$output")/vibez-LICENSE"
