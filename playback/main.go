@@ -81,14 +81,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if _, userToken := cfg.GetAppleTokens(); userToken == "" && cfg.Storefront() == "" {
-		// Browsing while signed out uses the US catalog. After sign-in, Apple supplies the account storefront.
-		cfg.SetStorefront("us")
-	}
+	_, savedUserToken := cfg.GetAppleTokens()
 	p := &playbackServer{
 		ctx: ctx, cfg: cfg, catalog: apple.New(cfg), configPath: configPath, helper: helper,
 		cacheToken: filepath.Join(cacheDir, "vibez", "devtoken.json"),
-		listeners:  make(map[chan struct{}]struct{}),
+		listeners:  make(map[chan struct{}]struct{}), checkingSession: savedUserToken != "",
 	}
 	defer p.close()
 
@@ -103,13 +100,9 @@ func run() error {
 			}
 		}
 	}()
-	go func() {
-		refreshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		if p.ensureDeveloperToken(refreshCtx) == nil {
-			p.checkSavedSession()
-		}
-	}()
+	if p.checkingSession {
+		go p.restoreSession()
+	}
 
 	server := &http.Server{
 		Handler: p.routes(token, listener.Addr().String()), ReadHeaderTimeout: 5 * time.Second,
@@ -205,6 +198,18 @@ func (p *playbackServer) signIn() {
 	p.mu.Unlock()
 }
 
+func (p *playbackServer) restoreSession() {
+	ctx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+	defer cancel()
+	if p.ensureDeveloperToken(ctx) == nil {
+		p.checkSavedSession()
+	}
+	p.mu.Lock()
+	p.checkingSession = false
+	p.mu.Unlock()
+	p.notify()
+}
+
 func (p *playbackServer) checkSavedSession() {
 	developerToken, userToken := p.cfg.GetAppleTokens()
 	if userToken == "" {
@@ -220,8 +225,6 @@ func (p *playbackServer) checkSavedSession() {
 		}
 		if storefront != "" {
 			p.cfg.SetStorefront(storefront)
-		} else if p.cfg.Storefront() == "" && outcome == auth.UserTokenRejected {
-			p.cfg.SetStorefront("us")
 		}
 	}
 	p.mu.Unlock()

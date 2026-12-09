@@ -2,20 +2,27 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"net/url"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 )
+
+//////////////////////////////////////////////////////////////////////////////
+// Pages and navigation
+//
+// The login and library menus use the same selection keys as music lists.
+// The back stack keeps the selection when returning from a child page.
+//////////////////////////////////////////////////////////////////////////////
 
 type screen string
 
 const (
+	loginScreen          screen = "login"
+	libraryScreen        screen = "library"
 	artistsScreen        screen = "artists"
 	albumsScreen         screen = "albums"
+	artistAlbumsScreen   screen = "artist albums"
 	tracksScreen         screen = "tracks"
 	playlistsScreen      screen = "playlists"
 	playlistTracksScreen screen = "playlist tracks"
@@ -23,240 +30,361 @@ const (
 	helpScreen           screen = "help"
 )
 
-type statusMsg playbackStatus
-type streamErrorMsg struct{ err error }
-type listMsg struct {
-	kind       string
-	items      []musicItem
-	tracks     []musicTrack
-	err        error
-	generation uint64
-}
-type actionMsg struct {
-	status playbackStatus
-	err    error
-}
-type searchMsg struct {
-	items []musicItem
-	err   error
-}
+var libraryChoices = []string{"Artists", "Playlists", "Albums"}
 
-//////////////////////////////////////////////////////////////////////////////
-// Terminal navigation and playback
-//
-// Artists are the opening screen. Enter follows an artist into albums and an
-// album into its tracks; saved playlists stay one key away in the same player.
-//////////////////////////////////////////////////////////////////////////////
+type pagePosition struct {
+	screen         screen
+	cursor, offset int
+	query          string
+}
 
 type model struct {
 	service *serviceClient
 	events  <-chan playbackStatus
+	theme   palette
+	width   int
+	height  int
 
-	width      int
-	height     int
-	current    screen
-	returnPage screen
-	cursor     int
-	offset     int
-	pending    bool
-	message    string
-	lastError  string
+	current   screen
+	history   []pagePosition
+	cursor    int
+	offset    int
+	pending   bool
+	listError string
 
-	artists       []musicItem
-	searchResults []musicItem
-	searchQuery   string
-	searchMode    bool
-	albums        []musicItem
-	tracks        []musicTrack
-	playlists     []musicItem
-	queue         []musicTrack
-	artist        musicItem
-	album         musicItem
-	playlist      musicItem
-	status        playbackStatus
-	generation    uint64
+	status         playbackStatus
+	statusReady    bool
+	loginRequested bool
+	actionError    string
+
+	librarySession context.Context
+	cancelLibrary  context.CancelFunc
+	library        map[screen]*libraryList
+	details        detailCache
+
+	searchQuery string
+	searchMode  bool
+	albumSearch albumSearch
+	art         artworkPreview
+	albums      []musicItem
+	tracks      []musicTrack
+	artist      musicItem
+	album       musicItem
+	playlist    musicItem
 }
 
-var (
-	accentStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("#fa233b")).Bold(true)
-	mutedStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#9b9ba0"))
-	selectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#ffffff")).Background(lipgloss.Color("#34343a")).Bold(true)
-	errorStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff686b"))
-)
-
 func newModel(client *serviceClient, events <-chan playbackStatus) *model {
-	return &model{service: client, events: events, current: artistsScreen, status: playbackStatus{Index: -1}}
+	return &model{
+		service: client, events: events, theme: loadPalette(), current: loginScreen,
+		status: playbackStatus{Index: -1},
+	}
 }
 
 func (m *model) Init() tea.Cmd {
-	return tea.Batch(m.getStatus(), waitForStatus(m.events))
+	return tea.Batch(waitForStatus(m.events), tea.RequestTerminalVersion)
 }
 
 func (m *model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
+	previous := m.current
+	next := m.update(message)
+	return m, tea.Batch(next, m.updateArtwork(), m.presentBitmap(previous != m.current), m.prefetchDetail())
+}
+
+func (m *model) update(message tea.Msg) tea.Cmd {
 	switch msg := message.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.setArtworkTerminal(m.art.foot, terminalCellSize())
 		m.clampCursor()
-		return m, nil
 	case statusMsg:
-		return m.updateStatus(playbackStatus(msg))
+		return tea.Batch(m.updateStatus(playbackStatus(msg)), waitForStatus(m.events))
+	case libraryPageMsg:
+		return m.receiveLibraryPage(msg)
+	case detailFocusMsg:
+		return m.startPrefetch(msg)
 	case listMsg:
-		if msg.generation != m.generation {
-			return m, nil
-		}
-		m.pending = false
-		if msg.err != nil {
-			m.lastError = msg.err.Error()
-			return m, nil
-		}
-		m.lastError = ""
-		switch msg.kind {
-		case "artists":
-			m.artists = msg.items
-		case "albums":
-			m.albums = msg.items
-		case "albumTracks", "playlistTracks":
-			m.tracks = msg.tracks
-		case "playlists":
-			m.playlists = msg.items
-		}
-		m.clampCursor()
-		return m, nil
-	case searchMsg:
-		if msg.err != nil {
-			m.lastError = msg.err.Error()
-			return m, nil
-		}
-		m.lastError = ""
-		m.searchResults = msg.items
-		m.cursor, m.offset = 0, 0
-		return m, nil
+		m.receiveList(msg)
 	case actionMsg:
-		m.pending = false
-		if msg.err != nil {
-			m.lastError = msg.err.Error()
-			return m, nil
+		if msg.login {
+			m.loginRequested = false
 		}
-		m.lastError = ""
-		m.status = msg.status
-		m.queue = msg.status.Queue
-		m.clampCursor()
-		return m, nil
-	case streamErrorMsg:
-		m.lastError = msg.err.Error()
-		return m, nil
+		m.actionError = ""
+		if msg.err != nil {
+			m.actionError = msg.err.Error()
+		}
+	case albumSearchMsg:
+		m.receiveAlbumSearch(msg)
+	case artworkMsg:
+		m.receiveArtwork(msg)
+	case tea.ColorProfileMsg:
+		m.art.color = msg.Profile > colorprofile.ASCII
+	case tea.TerminalVersionMsg:
+		m.setArtworkTerminal(strings.HasPrefix(strings.ToLower(msg.String()), "foot"), terminalCellSize())
+	case paintBitmapMsg:
+		return m.paintBitmap(msg)
+	case tea.PasteMsg:
+		if m.searchMode {
+			m.searchQuery += strings.Join(strings.Fields(msg.Content), " ")
+			return m.searchChanged()
+		}
 	case tea.KeyPressMsg:
-		return m, m.handleKey(msg)
+		return m.handleKey(msg)
 	}
-	return m, nil
+	return nil
 }
 
-func (m *model) updateStatus(next playbackStatus) (tea.Model, tea.Cmd) {
+func (m *model) updateStatus(next playbackStatus) tea.Cmd {
+	var preload tea.Cmd
 	wasSignedIn := m.status.SignedIn
-	m.status = next
-	m.queue = next.Queue
-	var commands []tea.Cmd
-	if next.SignedIn && !wasSignedIn {
-		m.message = "Apple Music is connected"
-		m.pending = true
-		commands = append(commands, m.loadArtists(), m.loadPlaylists())
+	m.status, m.statusReady = next, true
+	if next.SignedIn != wasSignedIn {
+		m.pending, m.searchMode = false, false
+		m.listError, m.actionError, m.searchQuery = "", "", ""
+		m.history = nil
+		m.cursor, m.offset = 0, 0
+		if next.SignedIn {
+			m.current = libraryScreen
+			preload = m.startLibrary()
+		} else {
+			m.cancelLibrary()
+			m.albumSearch.reset()
+			m.art.cache = nil
+			m.details = detailCache{}
+			m.librarySession, m.cancelLibrary, m.library = nil, nil, nil
+			m.current = loginScreen
+			m.albums, m.tracks = nil, nil
+		}
 	}
-	if wasSignedIn && !next.SignedIn {
-		m.artists, m.albums, m.tracks, m.playlists, m.queue = nil, nil, nil, nil, nil
-		m.lastError = "Apple Music sign-in expired. Press s to sign in again."
+	m.clampCursor()
+	return preload
+}
+
+func (m *model) open(page screen) {
+	m.history = append(m.history, pagePosition{m.current, m.cursor, m.offset, m.searchQuery})
+	m.current, m.cursor, m.offset = page, 0, 0
+	m.searchQuery, m.searchMode = "", false
+	m.actionError = ""
+}
+
+func (m *model) goBack() {
+	if len(m.history) == 0 {
+		return
 	}
-	if next.Error != "" {
-		m.lastError = next.Error
-	} else if !wasSignedIn || next.SignedIn {
-		m.lastError = ""
+	if m.current != helpScreen && m.current != queueScreen {
+		m.pending, m.listError = false, ""
 	}
-	commands = append(commands, waitForStatus(m.events))
-	return m, tea.Batch(commands...)
+	if m.current == albumsScreen {
+		m.albumSearch.reset()
+	}
+	last := m.history[len(m.history)-1]
+	m.history = m.history[:len(m.history)-1]
+	m.current, m.cursor, m.offset = last.screen, last.cursor, last.offset
+	m.searchQuery, m.searchMode = last.query, false
+	m.actionError = ""
+	m.clampCursor()
 }
 
 func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	key := msg.String()
+	if key == "ctrl+c" || (key == "Q" && !m.searchMode) {
+		return tea.Quit
+	}
 	if m.searchMode {
 		switch key {
 		case "esc":
-			m.searchMode = false
-			m.searchQuery = ""
-			m.searchResults = nil
-			return nil
+			m.searchQuery, m.searchMode = "", false
 		case "enter":
+			if m.itemCount() == 0 {
+				return nil
+			}
 			m.searchMode = false
-			query := m.searchQuery
-			return func() tea.Msg {
-				items, err := getJSON[[]musicItem](context.Background(), m.service, "/search?q="+url.QueryEscape(query))
-				return searchMsg{items: items, err: err}
+			return m.openSelected()
+		case "up", "down":
+			if key == "up" {
+				m.cursor--
+			} else {
+				m.cursor++
 			}
+			m.clampCursor()
+			return nil
 		case "backspace":
-			query := []rune(m.searchQuery)
-			if len(query) > 0 {
-				m.searchQuery = string(query[:len(query)-1])
-			}
-			return nil
+			runes := []rune(m.searchQuery)
+			m.searchQuery = string(runes[:max(0, len(runes)-1)])
 		default:
-			if msg.Text != "" {
-				m.searchQuery += msg.Text
+			if msg.Text == "" {
+				return nil
 			}
-			return nil
+			m.searchQuery += msg.Text
 		}
+		return m.searchChanged()
 	}
-
 	switch key {
-	case "ctrl+c", "Q":
-		return tea.Quit
 	case "?":
 		if m.current == helpScreen {
-			m.current = m.returnPage
+			m.goBack()
 		} else {
-			m.returnPage, m.current = m.current, helpScreen
+			m.open(helpScreen)
 		}
-		return nil
-	case "esc", "backspace":
-		m.goBack()
-		return nil
-	case "tab":
-		m.current = playlistsScreen
-		m.cursor, m.offset = 0, 0
-		if len(m.playlists) == 0 && m.status.SignedIn {
-			m.pending = true
-			return m.loadPlaylists()
+	case "esc", "backspace", "-", "h":
+		if m.searchQuery != "" {
+			m.searchQuery = ""
+			return m.searchChanged()
+		} else {
+			m.goBack()
 		}
-		return nil
-	case "shift+tab":
-		m.current = artistsScreen
-		m.cursor, m.offset = 0, 0
-		return nil
 	case "up", "k":
-		if m.cursor > 0 {
-			m.cursor--
-		}
-		m.keepCursorVisible()
-		return nil
+		m.cursor--
 	case "down", "j":
-		if m.cursor+1 < m.itemCount() {
-			m.cursor++
-		}
-		m.keepCursorVisible()
-		return nil
+		m.cursor++
 	case "pgup":
-		m.cursor = max(0, m.cursor-m.listHeight())
-		m.keepCursorVisible()
-		return nil
+		m.cursor -= m.listHeight()
 	case "pgdown":
-		m.cursor = min(max(0, m.itemCount()-1), m.cursor+m.listHeight())
-		m.keepCursorVisible()
-		return nil
+		m.cursor += m.listHeight()
 	case "enter":
 		return m.openSelected()
-	case "s":
-		if m.status.SignedIn || m.status.SigningIn {
+	case "q":
+		if m.status.SignedIn && m.current != queueScreen && m.current != helpScreen {
+			m.open(queueScreen)
+		}
+	case "tab", "shift+tab":
+		if m.current == libraryScreen {
+			step := 1
+			if key == "shift+tab" {
+				step = -1
+			}
+			m.cursor = (m.cursor + step + len(libraryChoices)) % len(libraryChoices)
+		}
+	case "/":
+		if m.searchable() {
+			m.searchMode = true
+		}
+	case "r":
+		if list := m.library[m.current]; list != nil && list.err != "" {
+			return m.loadLibraryPage(m.current)
+		}
+		if m.listError != "" && m.current != helpScreen && m.current != queueScreen {
+			return m.loadPage()
+		}
+	default:
+		if m.status.SignedIn && m.current != helpScreen {
+			return m.playbackKey(key)
+		}
+	}
+	m.clampCursor()
+	return nil
+}
+
+func (m *model) openSelected() tea.Cmd {
+	switch m.current {
+	case loginScreen:
+		if m.cursor == 1 {
+			return tea.Quit
+		}
+		if !m.statusReady || m.status.CheckingSession || m.status.SigningIn || m.loginRequested {
 			return nil
 		}
-		m.pending = true
-		return m.postAction("/login", map[string]any{})
+		m.loginRequested, m.actionError = true, ""
+		return m.postAction("/login", nil)
+	case libraryScreen:
+		m.open([]screen{artistsScreen, playlistsScreen, albumsScreen}[m.cursor])
+		return nil
+	case artistsScreen:
+		items := m.visibleItems()
+		if len(items) == 0 {
+			return nil
+		}
+		m.artist = items[m.cursor]
+		m.open(artistAlbumsScreen)
+		m.albums = nil
+	case albumsScreen, artistAlbumsScreen:
+		items := m.visibleItems()
+		if m.cursor == len(items) {
+			if m.showMoreAlbums() {
+				return m.loadLibraryPage(albumsScreen)
+			}
+			return nil
+		}
+		m.album = items[m.cursor]
+		m.open(tracksScreen)
+		m.tracks = nil
+	case playlistsScreen:
+		items := m.visibleItems()
+		if len(items) == 0 {
+			return nil
+		}
+		m.playlist = items[m.cursor]
+		m.open(playlistTracksScreen)
+		m.tracks = nil
+	case tracksScreen, playlistTracksScreen:
+		if indexes := m.visibleTracks(); m.cursor < len(indexes) {
+			return m.playCollection(indexes[m.cursor], false)
+		}
+		return nil
+	case queueScreen:
+		if indexes := m.visibleTracks(); m.cursor < len(indexes) {
+			return m.transport(map[string]any{"action": "playIndex", "index": indexes[m.cursor]})
+		}
+		return nil
+	default:
+		return nil
+	}
+	return m.loadPage()
+}
+
+func (m model) itemCount() int {
+	switch m.current {
+	case loginScreen:
+		return 2
+	case libraryScreen:
+		return len(libraryChoices)
+	case artistsScreen, albumsScreen, artistAlbumsScreen, playlistsScreen:
+		count := len(m.visibleItems())
+		if m.showMoreAlbums() {
+			count++
+		}
+		return count
+	case tracksScreen, playlistTracksScreen, queueScreen:
+		return len(m.visibleTracks())
+	case helpScreen:
+		return len(shortcuts)
+	}
+	return 0
+}
+
+func (m *model) clampCursor() {
+	m.cursor = min(max(0, m.cursor), max(0, m.itemCount()-1))
+	m.offset = max(m.cursor-m.listHeight()+1, min(m.offset, m.cursor))
+}
+
+type statusMsg playbackStatus
+
+func waitForStatus(events <-chan playbackStatus) tea.Cmd {
+	if events == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		state, ok := <-events
+		if !ok {
+			return nil
+		}
+		return statusMsg(state)
+	}
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Queue and transport commands
+//
+// Send the chosen tracks in library order and use the playback stream as the
+// source of truth for the queue, session and now-playing information.
+//////////////////////////////////////////////////////////////////////////////
+
+type actionMsg struct {
+	login bool
+	err   error
+}
+
+func (m *model) playbackKey(key string) tea.Cmd {
+	switch key {
 	case "space":
 		if m.status.Playing {
 			return m.transport(map[string]any{"action": "pause"})
@@ -268,7 +396,10 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.transport(map[string]any{"action": "previous"})
 	case "z":
 		if m.current == tracksScreen || m.current == playlistTracksScreen {
-			return m.playCollection(m.cursor, true)
+			if indexes := m.visibleTracks(); m.cursor < len(indexes) {
+				return m.playCollection(indexes[m.cursor], true)
+			}
+			return nil
 		}
 		return m.transport(map[string]any{"action": "shuffle", "shuffle": !m.status.Shuffle})
 	case "[":
@@ -277,418 +408,53 @@ func (m *model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		return m.transport(map[string]any{"action": "seek", "positionMs": min(m.status.DurationMS, m.status.PositionMS+10_000)})
 	case "a":
 		if m.current == tracksScreen || m.current == playlistTracksScreen {
-			return m.appendSelectedTrack()
+			if indexes := m.visibleTracks(); m.cursor < len(indexes) {
+				return m.postAction("/queue/append", map[string]any{"tracks": []musicTrack{m.tracks[indexes[m.cursor]]}})
+			}
 		}
-	case "q":
-		m.returnPage, m.current = m.current, queueScreen
-		m.cursor, m.offset = 0, 0
-		m.queue = m.status.Queue
-		return nil
-	case "r":
-		return m.getStatus()
-	case "/":
-		if m.current == artistsScreen {
-			m.searchMode = true
-			m.searchQuery = ""
-			m.message = "Type an artist name, then press Enter"
-		}
-		return nil
 	case "x":
-		if m.current == queueScreen && m.cursor < len(m.queue) {
-			return m.transport(map[string]any{"action": "remove", "from": m.cursor})
+		if m.current == queueScreen {
+			if indexes := m.visibleTracks(); m.cursor < len(indexes) {
+				return m.transport(map[string]any{"action": "remove", "from": indexes[m.cursor]})
+			}
 		}
 	case "K", "shift+k":
 		if m.current == queueScreen && m.cursor > 0 {
-			return m.moveQueue(m.cursor, m.cursor-1)
+			indexes := m.visibleTracks()
+			return m.moveQueue(indexes[m.cursor], indexes[m.cursor-1])
 		}
 	case "J", "shift+j":
-		if m.current == queueScreen && m.cursor+1 < len(m.queue) {
-			return m.moveQueue(m.cursor, m.cursor+1)
+		if m.current == queueScreen {
+			if indexes := m.visibleTracks(); m.cursor+1 < len(indexes) {
+				return m.moveQueue(indexes[m.cursor], indexes[m.cursor+1])
+			}
 		}
 	}
 	return nil
 }
 
-func (m *model) goBack() {
-	switch m.current {
-	case helpScreen, queueScreen:
-		m.current = m.returnPage
-	case tracksScreen:
-		m.current = albumsScreen
-		m.cursor, m.offset = 0, 0
-	case playlistTracksScreen:
-		m.current = playlistsScreen
-		m.cursor, m.offset = 0, 0
-	case albumsScreen:
-		m.current = artistsScreen
-		m.cursor, m.offset = 0, 0
-	}
-}
-
-func (m *model) openSelected() tea.Cmd {
-	if m.current == queueScreen {
-		if m.cursor < len(m.queue) {
-			return m.transport(map[string]any{"action": "playIndex", "index": m.cursor})
-		}
-		return nil
-	}
-	switch m.current {
-	case artistsScreen:
-		items := m.visibleArtists()
-		if m.cursor >= len(items) {
-			return nil
-		}
-		m.artist = items[m.cursor]
-		m.current = albumsScreen
-		m.cursor, m.offset = 0, 0
-		m.albums, m.tracks = nil, nil
-		m.generation++
-		m.pending = true
-		return m.loadArtistAlbums(m.artist, m.generation)
-	case albumsScreen:
-		if m.cursor >= len(m.albums) {
-			return nil
-		}
-		m.album = m.albums[m.cursor]
-		m.current = tracksScreen
-		m.cursor, m.offset = 0, 0
-		m.tracks = nil
-		m.generation++
-		m.pending = true
-		return m.loadAlbumTracks(m.album, m.generation)
-	case playlistsScreen:
-		if m.cursor >= len(m.playlists) {
-			return nil
-		}
-		m.playlist = m.playlists[m.cursor]
-		m.current = playlistTracksScreen
-		m.cursor, m.offset = 0, 0
-		m.tracks = nil
-		m.generation++
-		m.pending = true
-		return m.loadPlaylistTracks(m.playlist, m.generation)
-	case tracksScreen, playlistTracksScreen:
-		if m.cursor < len(m.tracks) {
-			return m.playCollection(m.cursor, false)
-		}
-	}
-	return nil
-}
-
-func (m *model) playCollection(index int, shuffle bool) tea.Cmd {
+func (m model) playCollection(index int, shuffle bool) tea.Cmd {
 	if index < 0 || index >= len(m.tracks) {
 		return nil
 	}
-	tracks := append([]musicTrack(nil), m.tracks...)
-	m.pending = true
-	return func() tea.Msg {
-		state, err := m.service.post(context.Background(), "/queue", map[string]any{"tracks": tracks, "index": index, "shuffle": shuffle})
-		return actionMsg{status: state, err: err}
-	}
+	return m.postAction("/queue", map[string]any{
+		"tracks": m.tracks, "index": index, "shuffle": shuffle,
+	})
 }
 
-func (m *model) appendSelectedTrack() tea.Cmd {
-	if m.cursor < 0 || m.cursor >= len(m.tracks) {
-		return nil
-	}
-	m.pending = true
-	track := m.tracks[m.cursor]
-	return func() tea.Msg {
-		state, err := m.service.post(context.Background(), "/queue/append", map[string]any{"tracks": []musicTrack{track}})
-		return actionMsg{status: state, err: err}
-	}
-}
-
-func (m *model) transport(body map[string]any) tea.Cmd {
-	m.pending = true
+func (m model) transport(body map[string]any) tea.Cmd {
 	return m.postAction("/transport", body)
 }
 
-func (m *model) moveQueue(from, to int) tea.Cmd {
+func (m model) moveQueue(from, to int) tea.Cmd {
 	return m.transport(map[string]any{"action": "move", "from": from, "to": to})
 }
 
 func (m model) postAction(route string, body map[string]any) tea.Cmd {
 	return func() tea.Msg {
-		state, err := m.service.post(context.Background(), route, body)
-		return actionMsg{status: state, err: err}
+		_, err := m.service.post(context.Background(), route, body)
+		return actionMsg{login: route == "/login", err: err}
 	}
-}
-
-func (m model) getStatus() tea.Cmd {
-	return func() tea.Msg {
-		var lastErr error
-		for attempt := 0; attempt < 12; attempt++ {
-			state, err := getJSON[playbackStatus](context.Background(), m.service, "/status")
-			if err == nil {
-				return statusMsg(state)
-			}
-			lastErr = err
-			time.Sleep(150 * time.Millisecond)
-		}
-		return streamErrorMsg{lastErr}
-	}
-}
-
-func (m model) loadArtists() tea.Cmd   { return m.loadItems("artists", "/artists") }
-func (m model) loadPlaylists() tea.Cmd { return m.loadItems("playlists", "/playlists") }
-func (m model) loadItems(kind, route string) tea.Cmd {
-	generation := m.generation
-	return func() tea.Msg {
-		items, err := getJSON[[]musicItem](context.Background(), m.service, route)
-		return listMsg{kind: kind, items: items, err: err, generation: generation}
-	}
-}
-
-func (m model) loadArtistAlbums(artist musicItem, generation uint64) tea.Cmd {
-	route := "/artists/" + url.PathEscape(artist.ID) + "/albums"
-	return func() tea.Msg {
-		items, err := getJSON[[]musicItem](context.Background(), m.service, route)
-		return listMsg{kind: "albums", items: items, err: err, generation: generation}
-	}
-}
-
-func (m model) loadAlbumTracks(album musicItem, generation uint64) tea.Cmd {
-	route := "/albums/" + url.PathEscape(album.ID) + "/tracks"
-	return func() tea.Msg {
-		tracks, err := getJSON[[]musicTrack](context.Background(), m.service, route)
-		return listMsg{kind: "albumTracks", tracks: tracks, err: err, generation: generation}
-	}
-}
-
-func (m model) loadPlaylistTracks(playlist musicItem, generation uint64) tea.Cmd {
-	route := "/playlists/" + url.PathEscape(playlist.ID) + "/tracks"
-	return func() tea.Msg {
-		tracks, err := getJSON[[]musicTrack](context.Background(), m.service, route)
-		return listMsg{kind: "playlistTracks", tracks: tracks, err: err, generation: generation}
-	}
-}
-
-func waitForStatus(events <-chan playbackStatus) tea.Cmd {
-	return func() tea.Msg {
-		state, ok := <-events
-		if !ok {
-			return nil
-		}
-		return statusMsg(state)
-	}
-}
-
-func (m model) visibleArtists() []musicItem {
-	if strings.TrimSpace(m.searchQuery) != "" && m.searchResults != nil {
-		return m.searchResults
-	}
-	return m.artists
-}
-
-func (m model) itemCount() int {
-	switch m.current {
-	case artistsScreen:
-		return len(m.visibleArtists())
-	case albumsScreen:
-		return len(m.albums)
-	case tracksScreen, playlistTracksScreen:
-		return len(m.tracks)
-	case playlistsScreen:
-		return len(m.playlists)
-	case queueScreen:
-		return len(m.queue)
-	}
-	return 0
-}
-
-func (m model) listHeight() int { return max(1, m.height-12) }
-func (m *model) clampCursor() {
-	m.cursor = min(max(0, m.cursor), max(0, m.itemCount()-1))
-	m.keepCursorVisible()
-}
-func (m *model) keepCursorVisible() {
-	height := m.listHeight()
-	if m.cursor < m.offset {
-		m.offset = m.cursor
-	}
-	if m.cursor >= m.offset+height {
-		m.offset = m.cursor - height + 1
-	}
-	if m.offset < 0 {
-		m.offset = 0
-	}
-}
-
-func (m model) View() tea.View {
-	if m.width == 0 {
-		return tea.NewView("OmarchyAppleMusic")
-	}
-	var content string
-	if m.current == helpScreen {
-		content = m.helpView()
-	} else {
-		content = m.mainView()
-	}
-	view := tea.NewView(content)
-	view.AltScreen = true
-	return view
-}
-
-func (m model) mainView() string {
-	width := max(36, m.width)
-	title := accentStyle.Render("OmarchyAppleMusic") + mutedStyle.Render("   Apple Music · native playback")
-	crumb := strings.ToUpper(string(m.current))
-	switch m.current {
-	case albumsScreen:
-		crumb = "ALBUMS  /  " + strings.ToUpper(m.artist.Name)
-	case tracksScreen:
-		crumb = "TRACKS  /  " + strings.ToUpper(m.album.Name)
-	case playlistTracksScreen:
-		crumb = "PLAYLIST  /  " + strings.ToUpper(m.playlist.Name)
-	}
-	if m.current == artistsScreen {
-		crumb = "ARTISTS"
-	}
-	if m.current == playlistsScreen {
-		crumb = "SAVED PLAYLISTS"
-	}
-	if m.current == queueScreen {
-		crumb = "UP NEXT"
-	}
-	var body string
-	if m.pending && m.itemCount() == 0 {
-		body = mutedStyle.Render("Connecting…")
-	} else if m.searchMode {
-		body = "Find an artist\n\n" + accentStyle.Render("/ ") + m.searchQuery + "▏\n\n" + mutedStyle.Render("Enter searches the catalog · Esc cancels")
-	} else {
-		body = m.listView()
-	}
-	if !m.pending && !m.searchMode && (m.current == artistsScreen && len(m.visibleArtists()) == 0 || m.current == playlistsScreen && len(m.playlists) == 0) {
-		if m.searchQuery != "" && m.searchResults != nil {
-			body = mutedStyle.Render("No artists found. Try another search.")
-		} else if m.status.SigningIn {
-			body = "Waiting for Apple Music sign-in to finish…\n\n" + mutedStyle.Render("Finish the one-time authorization in your browser.")
-		} else if !m.status.SignedIn {
-			body = "Your Apple Music library is ready when you are.\n\n" + accentStyle.Render("s") + "  Sign in" + mutedStyle.Render("  (opens your browser once)\n\nPlayback stays in this terminal app.")
-		} else if m.current == artistsScreen {
-			body = mutedStyle.Render("No saved artists yet. Press / to find one in the catalog.")
-		} else {
-			body = mutedStyle.Render("No saved playlists found.")
-		}
-	}
-	if m.lastError != "" {
-		body += "\n\n" + errorStyle.Render(m.lastError)
-	}
-	if m.message != "" {
-		body += "\n\n" + mutedStyle.Render(m.message)
-	}
-
-	listPanel := lipgloss.NewStyle().Width(width-4).Padding(1, 2).Render(body)
-	header := lipgloss.NewStyle().Width(width).Padding(1, 2).Render(title + "\n" + mutedStyle.Render(crumb))
-	now := m.nowPlaying(width)
-	footer := m.keyHints(width)
-	return lipgloss.JoinVertical(lipgloss.Left, header, listPanel, now, footer)
-}
-
-func (m model) listView() string {
-	rows := make([]string, 0)
-	items := m.visibleItems()
-	end := min(len(items), m.offset+m.listHeight())
-	for index := m.offset; index < end; index++ {
-		label := items[index]
-		marker := "  "
-		if index == m.cursor {
-			marker = accentStyle.Render("› ")
-			label = selectedStyle.Render(label)
-		}
-		rows = append(rows, marker+label)
-	}
-	if len(rows) == 0 {
-		return mutedStyle.Render("Nothing here yet.")
-	}
-	return strings.Join(rows, "\n")
-}
-
-func (m model) visibleItems() []string {
-	items := make([]string, 0, m.itemCount())
-	switch m.current {
-	case artistsScreen:
-		for _, item := range m.visibleArtists() {
-			items = append(items, item.Name)
-		}
-	case albumsScreen:
-		for _, item := range m.albums {
-			label := item.Name
-			if item.Subtitle != "" {
-				label += "  ·  " + item.Subtitle
-			}
-			items = append(items, label)
-		}
-	case playlistsScreen:
-		for _, item := range m.playlists {
-			items = append(items, item.Name)
-		}
-	case tracksScreen, playlistTracksScreen:
-		for _, track := range m.tracks {
-			items = append(items, fmt.Sprintf("%-42s  %s  %s", track.Title, track.Artist, formatDuration(track.DurationMS)))
-		}
-	case queueScreen:
-		for _, track := range m.queue {
-			items = append(items, fmt.Sprintf("%-42s  %s", track.Title, track.Artist))
-		}
-	}
-	return items
-}
-
-func (m model) nowPlaying(width int) string {
-	name := "Nothing playing"
-	if m.status.Index >= 0 && m.status.Index < len(m.status.Queue) {
-		track := m.status.Queue[m.status.Index]
-		name = track.Title + "  —  " + track.Artist
-	}
-	state := "paused"
-	if m.status.Loading {
-		state = "loading"
-	} else if m.status.Playing {
-		state = "playing"
-	}
-	barWidth := max(10, min(28, width/4))
-	progress := 0
-	if m.status.DurationMS > 0 {
-		progress = int(float64(barWidth) * float64(m.status.PositionMS) / float64(m.status.DurationMS))
-	}
-	progress = min(barWidth, max(0, progress))
-	bar := accentStyle.Render(strings.Repeat("━", progress)) + mutedStyle.Render(strings.Repeat("─", barWidth-progress))
-	line := fmt.Sprintf("%s  %s  %s / %s", name, state, formatDuration(m.status.PositionMS), formatDuration(m.status.DurationMS))
-	return lipgloss.NewStyle().Width(width).Padding(1, 2).Render(line + "\n" + bar)
-}
-
-func (m model) keyHints(width int) string {
-	hints := "↑/↓ move   Enter open/play   Esc back   Tab playlists   / search artists   s sign in   Space play/pause   [ ] seek   n next   p previous   q queue   ? help   Q quit"
-	if m.current == tracksScreen || m.current == playlistTracksScreen {
-		hints = "↑/↓ move   Enter play from here   z shuffle collection   a add track to queue   Esc back   Space play/pause   [ ] seek   q queue   ? help   Q quit"
-	}
-	if m.current == queueScreen {
-		hints = "↑/↓ select   Enter play   x remove   J/K move   Esc back   Space play/pause   ? help   Q quit"
-	}
-	return lipgloss.NewStyle().Width(width).Padding(0, 2, 1, 2).Render(mutedStyle.Render(hints))
-}
-
-func (m model) helpView() string {
-	return lipgloss.NewStyle().Padding(2, 3).Render(accentStyle.Render("OmarchyAppleMusic") + "\n\n" +
-		"Artists are the opening view. Open an artist, choose an album, then play any track.\n\n" +
-		"Enter   Open artist or album; play the selected track\n" +
-		"Tab     Saved playlists\n" +
-		"/       Search catalog artists\n" +
-		"s       Sign in (opens the browser once)\n" +
-		"z       Shuffle the selected collection\n" +
-		"a       Add selected track to the queue\n" +
-		"Space   Play or pause\n" +
-		"n / p   Next or previous track\n" +
-		"q       Queue; Enter plays a queued track, x removes it\n" +
-		"Esc     Go back\n" +
-		"Q       Quit")
-}
-
-func formatDuration(milliseconds int64) string {
-	seconds := max(int64(0), milliseconds/1000)
-	return fmt.Sprintf("%d:%02d", seconds/60, seconds%60)
 }
 
 var _ tea.Model = (*model)(nil)

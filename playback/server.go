@@ -27,27 +27,29 @@ type playbackServer struct {
 	helper     string
 	cacheToken string
 
-	mu          sync.Mutex
-	tokenMu     sync.Mutex
-	transportMu sync.Mutex
-	player      *browserless.Player
-	listeners   map[chan struct{}]struct{}
-	issue       string
-	signingIn   bool
+	mu              sync.Mutex
+	tokenMu         sync.Mutex
+	transportMu     sync.Mutex
+	player          *browserless.Player
+	listeners       map[chan struct{}]struct{}
+	issue           string
+	signingIn       bool
+	checkingSession bool
 }
 
 type status struct {
-	SignedIn   bool    `json:"signedIn"`
-	SigningIn  bool    `json:"signingIn"`
-	Playing    bool    `json:"playing"`
-	Loading    bool    `json:"loading"`
-	PositionMS int64   `json:"positionMs"`
-	DurationMS int64   `json:"durationMs"`
-	Volume     float64 `json:"volume"`
-	Shuffle    bool    `json:"shuffle"`
-	Index      int     `json:"index"`
-	Queue      []track `json:"queue"`
-	Error      string  `json:"error"`
+	CheckingSession bool    `json:"checkingSession"`
+	SignedIn        bool    `json:"signedIn"`
+	SigningIn       bool    `json:"signingIn"`
+	Playing         bool    `json:"playing"`
+	Loading         bool    `json:"loading"`
+	PositionMS      int64   `json:"positionMs"`
+	DurationMS      int64   `json:"durationMs"`
+	Volume          float64 `json:"volume"`
+	Shuffle         bool    `json:"shuffle"`
+	Index           int     `json:"index"`
+	Queue           []track `json:"queue"`
+	Error           string  `json:"error"`
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -61,12 +63,13 @@ func (p *playbackServer) routes(token, host string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", p.getStatus)
 	mux.HandleFunc("GET /events", p.events)
-	mux.HandleFunc("GET /artists", p.browseRoute(true, p.artists))
-	mux.HandleFunc("GET /search", p.browseRoute(false, p.search))
-	mux.HandleFunc("GET /artists/{id}/albums", p.browseRoute(false, p.artistAlbums))
-	mux.HandleFunc("GET /playlists", p.browseRoute(true, p.playlists))
-	mux.HandleFunc("GET /albums/{id}/tracks", p.browseRoute(false, p.albumTracks))
-	mux.HandleFunc("GET /playlists/{id}/tracks", p.browseRoute(true, p.playlistTracks))
+	mux.HandleFunc("GET /artists", p.libraryRoute(p.artists))
+	mux.HandleFunc("GET /artists/{id}/albums", p.libraryRoute(p.artistAlbums))
+	mux.HandleFunc("GET /albums", p.libraryRoute(p.albums))
+	mux.HandleFunc("GET /albums/search", p.libraryRoute(p.searchAlbums))
+	mux.HandleFunc("GET /albums/{id}/tracks", p.libraryRoute(p.albumTracks))
+	mux.HandleFunc("GET /playlists", p.libraryRoute(p.playlists))
+	mux.HandleFunc("GET /playlists/{id}/tracks", p.libraryRoute(p.playlistTracks))
 	mux.HandleFunc("POST /login", p.login)
 	mux.HandleFunc("POST /queue", p.queue)
 	mux.HandleFunc("POST /queue/append", p.queue)
@@ -83,9 +86,17 @@ func (p *playbackServer) routes(token, host string) http.Handler {
 	})
 }
 
-func (p *playbackServer) browseRoute(library bool, action http.HandlerFunc) http.HandlerFunc {
+func (p *playbackServer) libraryRoute(action http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p.browse(w, r, library, action)
+		if !p.signedIn() {
+			writeError(w, http.StatusUnauthorized, "Sign in to browse your Apple Music library.")
+			return
+		}
+		if err := p.ensureDeveloperToken(r.Context()); err != nil {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
+		action(w, r)
 	}
 }
 
@@ -108,7 +119,7 @@ func (p *playbackServer) snapshot() status {
 	p.mu.Lock()
 	current := p.player
 	snapshot := status{
-		SignedIn: p.signedIn(), SigningIn: p.signingIn, Error: p.issue,
+		CheckingSession: p.checkingSession, SignedIn: !p.checkingSession && p.signedIn(), SigningIn: p.signingIn, Error: p.issue,
 		Queue: []track{}, Index: -1, Volume: 1,
 	}
 	p.mu.Unlock()
@@ -197,7 +208,7 @@ func (p *playbackServer) events(w http.ResponseWriter, r *http.Request) {
 
 func (p *playbackServer) login(w http.ResponseWriter, _ *http.Request) {
 	p.mu.Lock()
-	if !p.signingIn {
+	if !p.checkingSession && !p.signingIn && !p.signedIn() {
 		p.signingIn = true
 		p.issue = ""
 		go p.signIn()

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/simone-vibes/vibez/internal/provider"
 )
@@ -41,15 +42,9 @@ func needleArtists(resources []needleArtistResource) []NeedleArtist {
 	return artists
 }
 
-func (a *AppleProvider) NeedleLibraryArtists(ctx context.Context) ([]NeedleArtist, error) {
-	type artistPage struct {
-		Data []needleArtistResource `json:"data"`
-		Next string                 `json:"next"`
-	}
-	return needleLibraryPages(ctx, a, "/me/library/artists?limit=100",
-		func(page artistPage) ([]NeedleArtist, string) {
-			return needleArtists(page.Data), page.Next
-		})
+func (a *AppleProvider) NeedleLibraryArtistPage(ctx context.Context, offset int) ([]NeedleArtist, int, error) {
+	artists, next, err := needleLibraryPage[needleArtistResource](ctx, a, "/me/library/artists", offset)
+	return needleArtists(artists), next, err
 }
 
 func (a *AppleProvider) NeedleLibraryArtistAlbums(ctx context.Context, id string) ([]provider.Album, error) {
@@ -57,14 +52,67 @@ func (a *AppleProvider) NeedleLibraryArtistAlbums(ctx context.Context, id string
 		return nil, err
 	}
 	endpoint := "/me/library/artists/" + url.PathEscape(id) + "/albums?limit=100"
+	return a.needleAlbums(ctx, endpoint)
+}
+
+func (a *AppleProvider) NeedleSearchLibraryAlbums(ctx context.Context, term string) ([]provider.Album, error) {
+	type albumSearchResponse struct {
+		Results struct {
+			Albums paginatedAlbums `json:"library-albums"`
+		} `json:"results"`
+	}
+	query := url.Values{"types": {"library-albums"}, "term": {term}, "limit": {"25"}}
+	return needleLibraryPages(ctx, a, "/me/library/search?"+query.Encode(),
+		func(page albumSearchResponse) ([]provider.Album, string) {
+			return needleAlbumItems(page.Results.Albums.Data), page.Results.Albums.Next
+		})
+}
+
+func (a *AppleProvider) NeedleLibraryAlbumPage(ctx context.Context, offset int) ([]provider.Album, int, error) {
+	albums, next, err := needleLibraryPage[albumResource](ctx, a, "/me/library/albums", offset)
+	return needleAlbumItems(albums), next, err
+}
+
+func needleLibraryPage[Resource any](ctx context.Context, a *AppleProvider, endpoint string, offset int) ([]Resource, int, error) {
+	req, err := a.newRequest(ctx, http.MethodGet, endpoint+"?limit=100&offset="+strconv.Itoa(offset))
+	if err != nil {
+		return nil, 0, err
+	}
+	var page struct {
+		Data []Resource `json:"data"`
+		Next string     `json:"next"`
+	}
+	if err := a.do(req, &page); err != nil {
+		return nil, 0, err
+	}
+
+	next := 0
+	if page.Next != "" {
+		link, err := url.Parse(page.Next)
+		if err != nil {
+			return nil, 0, err
+		}
+		next, err = strconv.Atoi(link.Query().Get("offset"))
+		if err != nil || next <= offset {
+			return nil, 0, fmt.Errorf("Apple Music returned an invalid next library page")
+		}
+	}
+	return page.Data, next, nil
+}
+
+func (a *AppleProvider) needleAlbums(ctx context.Context, endpoint string) ([]provider.Album, error) {
 	return needleLibraryPages(ctx, a, endpoint,
 		func(page paginatedAlbums) ([]provider.Album, string) {
-			albums := make([]provider.Album, 0, len(page.Data))
-			for _, album := range page.Data {
-				albums = append(albums, toAlbum(album))
-			}
-			return albums, page.Next
+			return needleAlbumItems(page.Data), page.Next
 		})
+}
+
+func needleAlbumItems(resources []albumResource) []provider.Album {
+	albums := make([]provider.Album, 0, len(resources))
+	for _, album := range resources {
+		albums = append(albums, toAlbum(album))
+	}
+	return albums
 }
 
 func needleLibraryPages[Page, Item any](ctx context.Context, a *AppleProvider, endpoint string,
@@ -87,29 +135,4 @@ func needleLibraryPages[Page, Item any](ctx context.Context, a *AppleProvider, e
 		endpoint = next
 	}
 	return result, nil
-}
-
-// NeedleSearchArtists looks in the catalog without asking for subscriber data.
-func (a *AppleProvider) NeedleSearchArtists(ctx context.Context, query string) ([]NeedleArtist, error) {
-	storefront, err := a.storefront(ctx)
-	if err != nil {
-		return nil, err
-	}
-	endpoint := fmt.Sprintf("/catalog/%s/search?term=%s&types=artists&limit=25",
-		storefront, url.QueryEscape(query))
-	req, err := a.newRequest(ctx, http.MethodGet, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	var found struct {
-		Results struct {
-			Artists struct {
-				Data []needleArtistResource `json:"data"`
-			} `json:"artists"`
-		} `json:"results"`
-	}
-	if err := a.do(req, &found); err != nil {
-		return nil, err
-	}
-	return needleArtists(found.Results.Artists.Data), nil
 }

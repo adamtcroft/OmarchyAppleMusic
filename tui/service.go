@@ -34,16 +34,17 @@ type musicTrack struct {
 }
 
 type playbackStatus struct {
-	SignedIn   bool         `json:"signedIn"`
-	SigningIn  bool         `json:"signingIn"`
-	Playing    bool         `json:"playing"`
-	Loading    bool         `json:"loading"`
-	PositionMS int64        `json:"positionMs"`
-	DurationMS int64        `json:"durationMs"`
-	Shuffle    bool         `json:"shuffle"`
-	Index      int          `json:"index"`
-	Queue      []musicTrack `json:"queue"`
-	Error      string       `json:"error"`
+	CheckingSession bool         `json:"checkingSession"`
+	SignedIn        bool         `json:"signedIn"`
+	SigningIn       bool         `json:"signingIn"`
+	Playing         bool         `json:"playing"`
+	Loading         bool         `json:"loading"`
+	PositionMS      int64        `json:"positionMs"`
+	DurationMS      int64        `json:"durationMs"`
+	Shuffle         bool         `json:"shuffle"`
+	Index           int          `json:"index"`
+	Queue           []musicTrack `json:"queue"`
+	Error           string       `json:"error"`
 }
 
 type serviceClient struct {
@@ -55,8 +56,8 @@ type serviceClient struct {
 //////////////////////////////////////////////////////////////////////////////
 // Loopback service client
 //
-// The UI speaks only to the local native playback process. Its bearer token is
-// held in memory, requests bypass environment proxies, and no web player exists.
+// This client talks to the local native playback process. Its bearer token
+// stays in memory and requests bypass environment proxies.
 //////////////////////////////////////////////////////////////////////////////
 
 func newServiceClient(address, token string) (*serviceClient, error) {

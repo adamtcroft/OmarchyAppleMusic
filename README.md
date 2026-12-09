@@ -1,6 +1,8 @@
 # OmarchyAppleMusic
 
-OmarchyAppleMusic is a terminal player for Apple Music on Omarchy. Open an artist, pick an album, and play from any track. Press Tab to browse your saved playlists. The browser opens for Apple sign-in. Playback uses the native Linux audio engine.
+OmarchyAppleMusic is a terminal player that uses the active Omarchy theme. Choose **Sign in to Apple Music** and press Enter to authorize the app in your browser. The app restores that session on later launches and opens **Your library**.
+
+The app starts loading your saved artists, playlists, and first page of albums as soon as your session is ready. You can browse the artists already loaded while the rest arrive. Open an artist to see their saved albums, or start an album or playlist at any track. The app preloads highlighted artists, albums, and playlists, then keeps their contents ready for the rest of the session. Playback uses the native Linux audio engine. The layout adapts to the terminal width and gives album covers more room in wide windows, including while you browse the tracks. Foot displays it as an image. Other terminals get a text preview that keeps the artwork’s proportions.
 
 ## Build and run
 
@@ -28,12 +30,9 @@ See [Playback on Omarchy](playback/README.md) for sign-in and audio details.
 
 | Key | Action |
 | --- | --- |
-| ↑ / ↓ | Move through a list |
+| ↑ / ↓ or j / k | Move through a list |
 | Enter | Open a selection or play the selected track |
-| Tab | Saved playlists |
-| Shift+Tab | Artists |
-| / | Search catalog artists |
-| s | Open Apple sign-in in the browser |
+| / | Filter the current music list as you type |
 | Space | Play or pause |
 | n / p | Next or previous track |
 | z | Shuffle the selected album or playlist |
@@ -42,6 +41,6 @@ See [Playback on Omarchy](playback/README.md) for sign-in and audio details.
 | x | Remove a queued track |
 | J / K | Move a queued track down or up |
 | [ / ] | Seek back or forward 10 seconds |
-| Esc | Go back |
+| - / Backspace / Esc / h | Go back |
 | ? | Show help |
 | Q / Ctrl+C | Quit |
