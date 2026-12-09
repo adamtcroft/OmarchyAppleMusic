@@ -26,6 +26,18 @@ omarchy menu refresh
 
 See [Playback on Omarchy](playback/README.md) for sign-in and audio details.
 
+## Windows x86-64 preview
+
+Download `OmarchyAppleMusic-windows-amd64` from a successful Windows build in
+the repository's Actions tab. Extract the ZIP and keep the three executables
+together. Open the folder in Windows Terminal and run
+`.\omarchy-apple-music.exe`. The first sign-in opens your browser. Library
+browsing and playback run in the terminal app, with a text preview for album art.
+
+To build the Windows bundle on Linux, install the MinGW-w64 x86-64 C and C++
+compilers and `unzip`, then run `./bin/build windows-amd64`. The bundle is
+written to `build/windows-amd64/`.
+
 ## Keys
 
 | Key | Action |

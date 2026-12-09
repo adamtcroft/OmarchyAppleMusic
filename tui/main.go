@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -59,9 +60,13 @@ func startService() (*serviceClient, *exec.Cmd, io.WriteCloser, error) {
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		path = filepath.Join(filepath.Dir(executable), "needle-playback")
+		name := "needle-playback"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		path = filepath.Join(filepath.Dir(executable), name)
 		if _, err := os.Stat(path); err != nil {
-			path, err = exec.LookPath("needle-playback")
+			path, err = exec.LookPath(name)
 			if err != nil {
 				return nil, nil, nil, errors.New("needle-playback is missing; install the OmarchyAppleMusic playback companion")
 			}

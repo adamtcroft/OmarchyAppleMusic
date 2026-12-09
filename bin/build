@@ -9,6 +9,25 @@ set -euo pipefail
 ##############################################################################
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-mkdir -p "$root/build"
-(cd "$root/tui" && go build -trimpath -o "$root/build/omarchy-apple-music" .)
-"$root/playback/build"
+case "${1:-linux}" in
+  linux)
+    output="$root/build"
+    suffix=
+    ;;
+  windows-amd64)
+    output="$root/build/windows-amd64"
+    suffix=.exe
+    export GOOS=windows GOARCH=amd64
+    export CC=${CC:-x86_64-w64-mingw32-gcc}
+    export CXX=${CXX:-x86_64-w64-mingw32-g++}
+    export CGO_ENABLED=1
+    ;;
+  *)
+    printf 'Usage: %s [linux|windows-amd64]\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+mkdir -p "$output"
+(cd "$root/tui" && go build -trimpath -o "$output/omarchy-apple-music$suffix" .)
+"$root/playback/build" "$output/needle-playback$suffix"

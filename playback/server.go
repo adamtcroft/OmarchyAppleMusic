@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/simone-vibes/vibez/internal/config"
+	"github.com/simone-vibes/vibez/internal/player"
 	"github.com/simone-vibes/vibez/internal/player/browserless"
-	"github.com/simone-vibes/vibez/internal/player/mpris"
 	"github.com/simone-vibes/vibez/internal/provider"
 	"github.com/simone-vibes/vibez/internal/provider/apple"
 )
@@ -206,6 +206,11 @@ func (p *playbackServer) events(w http.ResponseWriter, r *http.Request) {
 // buttons and desktop media keys through that same player.
 //////////////////////////////////////////////////////////////////////////////
 
+type desktopMedia interface {
+	Update(player.State)
+	Close() error
+}
+
 func (p *playbackServer) login(w http.ResponseWriter, _ *http.Request) {
 	p.mu.Lock()
 	if !p.checkingSession && !p.signingIn && !p.signedIn() {
@@ -237,7 +242,7 @@ func (p *playbackServer) startPlayer() (*browserless.Player, error) {
 	p.player = player
 	p.issue = ""
 	p.mu.Unlock()
-	media, _ := mpris.NewServer(player)
+	media := openDesktopMedia(player)
 	updates := player.Subscribe()
 	go func() {
 		if media != nil {

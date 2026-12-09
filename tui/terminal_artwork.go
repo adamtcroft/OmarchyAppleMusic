@@ -3,14 +3,12 @@ package main
 import (
 	"fmt"
 	"image"
-	"os"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi/sixel"
 	"golang.org/x/image/draw"
-	"golang.org/x/sys/unix"
 )
 
 //////////////////////////////////////////////////////////////////////////////
@@ -19,14 +17,6 @@ import (
 // Fit the source image inside the preview using the terminal's pixel cell
 // size. Foot can paint that bitmap directly in the reserved blank cells.
 //////////////////////////////////////////////////////////////////////////////
-
-func terminalCellSize() image.Point {
-	size, err := unix.IoctlGetWinsize(int(os.Stdout.Fd()), unix.TIOCGWINSZ)
-	if err != nil || size.Col == 0 || size.Row == 0 {
-		return image.Point{}
-	}
-	return image.Pt(int(size.Xpixel)/int(size.Col), int(size.Ypixel)/int(size.Row))
-}
 
 func fitCover(source, box image.Point) image.Point {
 	if source.X*box.Y > source.Y*box.X {

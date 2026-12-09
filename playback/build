@@ -25,7 +25,7 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 git -C "$source" archive "$commit" | tar -x -C "$stage"
 mkdir -p "$stage/cmd/needle-playback" "$(dirname -- "$output")"
-cp "$root/playback/"{main,server,catalog}.go "$stage/cmd/needle-playback/"
+cp "$root/playback/"{main,server,catalog,media_linux,media_windows}.go "$stage/cmd/needle-playback/"
 cp "$root/playback/library.go" "$stage/internal/provider/apple/needle_library.go"
 cp "$root/playback/collection.go" "$stage/internal/player/browserless/needle_collection.go"
 sed -i 's@org.mpris.MediaPlayer2.vibez@org.mpris.MediaPlayer2.needle@g; s@/org/vibez/track/@/org/needle/track/@g; s@"vibez"@"OmarchyAppleMusic"@g' "$stage/internal/player/mpris/server.go"
@@ -34,22 +34,38 @@ output=$(realpath -m -- "$output")
 
 # The upstream release handles one-time sign-in and obtains its own developer
 # token. Keep its broker credentials in that release instead of duplicating them.
-if [[ $(uname -m) != x86_64 ]]; then
-  printf 'The bundled sign-in helper currently supports Linux x86-64.\n' >&2
-  exit 1
-fi
-helper=$(dirname -- "$output")/needle-auth
-archive=${VIBEZ_AUTH_ARCHIVE:-"$stage/vibez_linux_amd64.tar.gz"}
+case "$(go env GOOS)/$(go env GOARCH)" in
+  linux/amd64)
+    asset=vibez_linux_amd64.tar.gz
+    checksum=ac9286f6c6e515510d62753487592187846184d3e682a166a073d5d130b11cbd
+    executable=vibez
+    helper=needle-auth
+    ;;
+  windows/amd64)
+    asset=vibez_windows_amd64.zip
+    checksum=b9ac8d45173a323ed2228b94adacb77c8f4c9e1e394bce776dc8843db47a05fa
+    executable=vibez.exe
+    helper=needle-auth.exe
+    ;;
+  *)
+    printf 'The bundled sign-in helper supports Linux and Windows on x86-64.\n' >&2
+    exit 1
+    ;;
+esac
+archive=${VIBEZ_AUTH_ARCHIVE:-"$stage/$asset"}
 if [[ ! -f "$archive" ]]; then
   curl -fLsS --max-time 120 \
-    https://github.com/simonepelosi/vibez/releases/download/v2.3.7/vibez_linux_amd64.tar.gz \
+    "https://github.com/simonepelosi/vibez/releases/download/v2.3.7/$asset" \
     -o "$archive"
 fi
-checksum=ac9286f6c6e515510d62753487592187846184d3e682a166a073d5d130b11cbd
 if [[ $(sha256sum < "$archive" | cut -d ' ' -f 1) != "$checksum" ]]; then
   printf 'Could not verify the Vibez sign-in helper.\n' >&2
   exit 1
 fi
-tar -xzf "$archive" -C "$stage" vibez
-install -m 0755 "$stage/vibez" "$helper"
+if [[ $asset == *.zip ]]; then
+  unzip -q "$archive" "$executable" -d "$stage"
+else
+  tar -xzf "$archive" -C "$stage" "$executable"
+fi
+install -m 0755 "$stage/$executable" "$(dirname -- "$output")/$helper"
 install -m 0644 "$stage/LICENSE" "$(dirname -- "$output")/vibez-LICENSE"

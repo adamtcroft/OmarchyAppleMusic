@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -46,12 +47,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	cacheDir = filepath.Join(cacheDir, "needle")
-	if err := os.MkdirAll(cacheDir, 0700); err != nil {
-		return err
-	}
-	if err := os.Setenv("XDG_CACHE_HOME", cacheDir); err != nil {
-		return err
+	// Both the player and the sign-in helper read the developer token under
+	// os.UserCacheDir. Linux can keep that cache separate via XDG_CACHE_HOME.
+	if runtime.GOOS == "linux" {
+		cacheDir = filepath.Join(cacheDir, "needle")
+		if err := os.MkdirAll(cacheDir, 0700); err != nil {
+			return err
+		}
+		if err := os.Setenv("XDG_CACHE_HOME", cacheDir); err != nil {
+			return err
+		}
 	}
 	configPath := filepath.Join(configDir, "needle", "apple-music.json")
 
@@ -61,7 +66,11 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		helper = filepath.Join(filepath.Dir(executable), "needle-auth")
+		name := "needle-auth"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		helper = filepath.Join(filepath.Dir(executable), name)
 	}
 
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")

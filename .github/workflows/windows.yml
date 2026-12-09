@@ -1,0 +1,75 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main, windows]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: tui/go.mod
+          cache-dependency-path: tui/go.sum
+      - name: Install the Windows cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64
+      - name: Build Windows executables
+        run: ./bin/build windows-amd64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OmarchyAppleMusic-windows-amd64
+          path: build/windows-amd64/
+          if-no-files-found: error
+
+  smoke-test:
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: tui/go.mod
+          cache-dependency-path: tui/go.sum
+      - name: Run terminal app tests
+        run: go -C tui test ./...
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: OmarchyAppleMusic-windows-amd64
+          path: build/windows-amd64
+      - name: Check playback companion startup and shutdown
+        shell: pwsh
+        run: |
+          $start = [System.Diagnostics.ProcessStartInfo]::new(
+            (Resolve-Path 'build/windows-amd64/needle-playback.exe').Path
+          )
+          $start.RedirectStandardInput = $true
+          $start.RedirectStandardOutput = $true
+          $player = [System.Diagnostics.Process]::Start($start)
+          try {
+            $line = $player.StandardOutput.ReadLineAsync()
+            if (!$line.Wait(10000) -or !$line.Result) {
+              throw 'The playback companion did not report a local address.'
+            }
+            $connection = ConvertFrom-Json $line.Result
+            $status = Invoke-RestMethod -Uri "$($connection.url)/status" -TimeoutSec 10 `
+              -Headers @{ Authorization = "Bearer $($connection.token)" }
+            if ($status.signedIn -ne $false -or $status.checkingSession -ne $false) {
+              throw 'The playback companion did not start signed out.'
+            }
+            $player.StandardInput.Close()
+            if (!$player.WaitForExit(5000) -or $player.ExitCode -ne 0) {
+              throw 'The playback companion did not exit cleanly after its input closed.'
+            }
+          } finally {
+            if (!$player.HasExited) { $player.Kill() }
+            $player.Dispose()
+          }
